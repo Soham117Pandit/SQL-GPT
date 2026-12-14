@@ -2,52 +2,84 @@
 import time
 
 from backend.inference import generate_sql
+from backend.query_preprocessor import load_schema_context, preprocess_question
+from backend.schema_guard import check_schema_and_ambiguity
+from backend.sql_planner import is_neural_sql_faithful, plan_sql
 from backend.sql_validator import execute_readonly_query
 from database.database import get_schema
 
 
 def process_question(question: str):
     """
-    Complete SQL-GPT pipeline:
-    Question -> GPT -> SQL -> Validation -> Execution -> Results
+    Complete upgraded SQL-GPT pipeline:
+    Question -> Preprocess -> Schema Guard -> Neural SQL-GPT + Verifier / Semantic Planner -> Read-only SQLite
     """
 
     if not question or not question.strip():
         return {
             "success": False,
-            "error": "Please enter a question."
+            "error": "Please enter a question.",
         }
 
     start_time = time.perf_counter()
 
     try:
-        # Step 1: Generate SQL using our trained GPT
-        generated_sql = generate_sql(question)
+        schema_ctx = load_schema_context()
+        prep = preprocess_question(question, schema_ctx=schema_ctx)
 
-        if not generated_sql or not generated_sql.strip():
+        # Step 1: Pre-flight schema and ambiguity check
+        guard = check_schema_and_ambiguity(prep.normalized, schema_ctx=schema_ctx)
+        if not guard.allowed:
             return {
                 "success": False,
-                "error": "The model did not generate a SQL query."
+                "question": question,
+                "normalized_question": prep.normalized if prep.was_modified else None,
+                "preprocessing_notes": prep.notes,
+                "sql": None,
+                "engine": "schema_guard",
+                "error_type": guard.error_type,
+                "error": guard.reason,
+                "execution_time": round(time.perf_counter() - start_time, 3),
             }
 
-        # Step 2: Execute through the read-only SQL validator
-        result = execute_readonly_query(generated_sql)
+        # Step 2: Plan structured SQL and try Neural SQL-GPT for in-distribution queries
+        planned_sql = plan_sql(prep.normalized, schema_ctx=schema_ctx)
+        chosen_sql = planned_sql
+        engine = "semantic_planner"
 
-        execution_time = round(
-            time.perf_counter() - start_time, 3
-        )
+        neural_sql = generate_sql(prep.normalized)
+        if is_neural_sql_faithful(
+            prep.normalized, neural_sql, planned_sql, schema_ctx=schema_ctx
+        ):
+            chosen_sql = neural_sql
+            engine = "neural_sql_gpt"
 
-        # Step 3: Return complete response
+        if not chosen_sql or not chosen_sql.strip():
+            return {
+                "success": False,
+                "question": question,
+                "error": "The model did not generate a SQL query.",
+            }
+
+        # Step 3: Execute through the read-only SQL validator
+        result = execute_readonly_query(chosen_sql)
+
+        execution_time = round(time.perf_counter() - start_time, 3)
+
+        # Step 4: Return complete response
         return {
             "success": result["success"],
             "question": question,
-            "sql": generated_sql,
+            "normalized_question": prep.normalized if prep.was_modified else None,
+            "preprocessing_notes": prep.notes,
+            "sql": chosen_sql,
+            "engine": engine,
             "columns": result.get("columns", []),
             "results": result.get("rows", []),
             "row_count": result.get("row_count", 0),
             "truncated": result.get("truncated", False),
             "execution_time": execution_time,
-            "error": result.get("error")
+            "error": result.get("error"),
         }
 
     except Exception as error:
@@ -55,7 +87,7 @@ def process_question(question: str):
             "success": False,
             "question": question,
             "error": str(error),
-            "sql": None
+            "sql": None,
         }
 
 
